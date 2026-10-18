@@ -1,6 +1,4 @@
-/* Phone Agent — dashboard page styles.
-   Light is the default (:root); dark overrides via html[data-theme="dark"],
-   driven by the head script in index.html (?theme= or prefers-color-scheme). */
+/* Phone Agent styles; dark via html[data-theme=dark]. */
 :root{--bg:#f5f6f8;--card:#ffffff;--line:#d9dde3;--tx:#161a22;--dim:#5b6472;--acc:#2b6be0;--ok:#177a43;--warn:#8a5a00;--err:#c93a3a;--btn:#e8ebf0;--btnline:#cfd4dc;--in:#7a3ce0;--acc-contrast:#ffffff}
 html[data-theme="dark"]{--bg:#0f1115;--card:#171a21;--line:#262b36;--tx:#e7eaf0;--dim:#98a1b3;--acc:#4f8cff;--ok:#37c978;--warn:#ffb44d;--err:#ff6161;--btn:#232936;--btnline:#262b36;--in:#b18cff;--acc-contrast:#0f1115}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}

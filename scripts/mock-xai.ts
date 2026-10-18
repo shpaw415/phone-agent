@@ -9,16 +9,31 @@
  * behave like a minimal voice agent: it transcribes, speaks a short line, then
  * calls hang_up_call so the test call ends on its own.
  *
+ * MOCK_SCENARIO=inbound adds a scripted French inbound-call flow:
+ * greeting on response.create → caller asks to leave a message → take_message
+ * tool call → message transcription while muted → thanks + hang_up_call.
+ *
  * Usage: bun scripts/mock-xai.ts [port]
  * Point the plugin at it: ob-plugin settings phone-agent gateway_base=http://127.0.0.1:4091
  */
 
 const PORT = Number(process.argv[2] ?? 4091);
+const SCENARIO = process.env.MOCK_SCENARIO || "";
 let mints = 0;
 let attempts = 0;
 
+// Refuse to double-start: a zombie instance holding the port poisons tests
+// silently (an old script replays instead of the new one).
+try {
+  const h = await fetch(`http://127.0.0.1:${PORT}/healthz`, { signal: AbortSignal.timeout(800) });
+  if (h.ok) {
+    console.error(`[mock-xai] port ${PORT} already serving — kill the old instance first (fuser -k ${PORT}/tcp)`);
+    process.exit(1);
+  }
+} catch {}
+
 function log(...a: unknown[]) {
-  console.log("[mock-xai]", ...a);
+  console.log("[mock-xai]", new Date().toISOString().slice(14, 23), ...a);
 }
 
 /* pcm16 24 kHz b64 tone (300 ms of 440 Hz) */
@@ -29,8 +44,9 @@ function tone(): string {
   return Buffer.from(pcm.buffer, 0, pcm.byteLength).toString("base64");
 }
 
+type St = { fired: boolean; stage: string; n: number; stageAt: number; whisper: string };
 /* websocket side */
-const sockets = new Map<any, { fired: boolean }>();
+const sockets = new Map<any, St>();
 
 Bun.serve({
   port: PORT,
@@ -38,7 +54,7 @@ Bun.serve({
     open(ws) {
       attempts++;
       log("WS attempt #", attempts);
-      sockets.set(ws, { fired: false });
+      sockets.set(ws, { fired: false, stage: SCENARIO === "inbound" ? "greet" : "", n: 0, stageAt: Date.now(), whisper: "" });
       if (attempts === 1) {
         log("attempt 1: simulating transient death (immediate close)");
         setTimeout(() => {
@@ -57,9 +73,106 @@ Bun.serve({
       }
       const t = String(m.type || "");
       const st = sockets.get(ws);
-      if (!st || st.fired) return;
+      if (!st) return;
+
+      /* ---- scripted French inbound scenario ---- */
+      if (SCENARIO === "inbound") {
+        const say = (obj: unknown, delay: number) =>
+          setTimeout(() => {
+            try {
+              ws.send(JSON.stringify(obj));
+            } catch {}
+          }, delay);
+        if (t === "session.update") {
+          try {
+            const sess = (m.session ?? {}) as any;
+            const reqUrl = String((ws.data as any)?.url || "");
+            const u = new URL(reqUrl || "http://x/v1/realtime");
+            require("node:fs").writeFileSync(
+              "/tmp/opencode/mock-xai-session.json",
+              JSON.stringify({ voice: sess.voice, instructions: sess.instructions, model: u.searchParams.get("model"), tools: (sess.tools ?? []).map((x: any) => x.name) }, null, 1),
+            );
+          } catch {}
+          return;
+        }
+        if (t === "conversation.item.create" && m.item?.content) {
+          const txt = String(m.item.content?.[0]?.text || "");
+          if (txt.includes("[Whisper")) {
+            st.whisper = txt.replace(/^\[Whisper[^\]]*\]\s*/i, "").trim();
+            log("inbound: whisper received →", st.whisper.slice(0, 60));
+          }
+          return;
+        }
+        if (t === "response.create") {
+          if (st.whisper) {
+            const w = st.whisper;
+            st.whisper = "";
+            log("inbound: acknowledging whisper");
+            say({ type: "response.output_audio_transcript.delta", delta: "Entendu! " + w + " C'est noté." }, 60);
+            for (let i = 0; i < 5; i++) say({ type: "response.output_audio.delta", delta: tone() }, 100 + i * 100);
+            say({ type: "response.done" }, 700);
+            return;
+          }
+          if (st.stage === "greet" || !st.stage) {
+            st.stage = "await_ask";
+            st.stageAt = Date.now();
+            log("inbound: greeting (response.create)");
+            say({ type: "response.output_audio_transcript.delta", delta: "Allô! Vous êtes chez Justin, je suis son assistant." }, 60);
+            for (let i = 0; i < 5; i++) say({ type: "response.output_audio.delta", delta: tone() }, 100 + i * 100);
+            say({ type: "response.done" }, 700);
+          } else if (st.stage === "wrap") {
+            st.stage = "bye";
+            log("inbound: thanks + goodbye");
+            say({ type: "response.output_audio_transcript.delta", delta: "Merci Coralie! Je vais transmettre le message à Justin. Au revoir!" }, 60);
+            for (let i = 0; i < 5; i++) say({ type: "response.output_audio.delta", delta: tone() }, 100 + i * 100);
+            say({ type: "response.done" }, 700);
+            say({ type: "response.output_item.done", item: { type: "function_call", call_id: "mock-bye-1", name: "hang_up_call", arguments: "{}" } }, 800);
+          }
+          return;
+        }
+        if (t === "input_audio_buffer.append") {
+          // Fire each scripted beat only after real time has passed in the
+          // stage — wall-clock, immune to tone pacing and reconnects.
+          st.n++;
+          if (st.stage === "await_ask" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
+            st.stage = "await_msg";
+            st.n = 0;
+            st.stageAt = Date.now();
+            log("inbound: caller asks → take_message");
+            say({ type: "conversation.item.input_audio_transcription.completed", transcript: "Bonjour, est-ce que je pourrais laisser un message à Justin?" }, 60);
+            say({ type: "response.done" }, 120);
+            say({ type: "response.output_item.done", item: { type: "function_call", call_id: "mock-msg-1", name: "take_message", arguments: "{}" } }, 200);
+          } else if (st.stage === "await_msg" && st.n >= 40 && Date.now() - st.stageAt > 1500) {
+            st.stage = "msg_said";
+            log("inbound: caller speaks the message (post-beep)");
+            say({ type: "conversation.item.input_audio_transcription.completed", transcript: "Oui! C'est Coralie. Dis à Justin que je passerai demain vers dix heures. Merci!" }, 400);
+            say({ type: "response.done" }, 900);
+          }
+          return;
+        }
+        if (t === "function_call_output" && m.call_id === "mock-msg-1") {
+          st.stage = "wrap";
+          log("inbound: voicemail finalized by bridge →", String(m.output || "").slice(0, 80));
+          return;
+        }
+        return;
+      }
+
+      /* ---- legacy generic flow (outbound tests) ---- */
+      if (st.fired) return;
       if (t === "session.update") {
-        log("session.update accepted");
+        // Record what the bridge asked for (voice, prompt, model) so tests
+        // can assert per-mission params actually reached the model.
+        try {
+          const sess = (m.session ?? {}) as any;
+          const reqUrl = String((ws.data as any)?.url || "");
+          const u = new URL(reqUrl || "http://x/v1/realtime");
+          require("node:fs").writeFileSync(
+            "/tmp/opencode/mock-xai-session.json",
+            JSON.stringify({ voice: sess.voice, instructions: sess.instructions, model: u.searchParams.get("model"), tools: (sess.tools ?? []).map((x: any) => x.name) }, null, 1),
+          );
+        } catch {}
+        log("session.update accepted (voice=" + (m.session?.voice ?? "?") + ")");
         return;
       }
       if (t === "input_audio_buffer.append") {
@@ -92,7 +205,7 @@ Bun.serve({
   async fetch(req, server) {
     const url = new URL(req.url);
     if (url.pathname === "/v1/realtime") {
-      const ok = server.upgrade(req);
+      const ok = server.upgrade(req, { data: { url: req.url } });
       return ok ? undefined : new Response("upgrade failed", { status: 400 });
     }
     if (req.method === "POST" && url.pathname === "/v1/realtime/client_secrets") {

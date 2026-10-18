@@ -17,6 +17,15 @@ import { createServer } from "node:http";
 
 const PORT = Number(process.argv[2] ?? 4090);
 
+// Refuse to double-start: a zombie instance holding the port poisons tests.
+try {
+  const h = await fetch(`http://127.0.0.1:${PORT}/healthz`, { signal: AbortSignal.timeout(800) });
+  if (h.ok) {
+    console.error(`[mock-twilio] port ${PORT} already serving — kill the old instance first (fuser -k ${PORT}/tcp)`);
+    process.exit(1);
+  }
+} catch {}
+
 /* ---- mulaw encode (8k) + speech-shaped caller audio ---- */
 function pcmToMulaw(pcm: Int16Array): Buffer {
   const BIAS = 0x84;
@@ -96,6 +105,8 @@ function log(...a: unknown[]) {
   console.log("[mock-twilio]", ...a);
 }
 
+const digitsOnly = (s: string) => String(s || "").replace(/\D+/g, "");
+
 async function postForm(url: string, params: Record<string, string>) {
   try {
     const res = await fetch(url, {
@@ -112,26 +123,27 @@ async function postForm(url: string, params: Record<string, string>) {
   }
 }
 
-/** Connect the simulated caller to the plugin media WS and speak. */
-function connectCaller(c: SimCall) {
-  // Forward the webhook query (mission=…) like Twilio customParameters would.
-  const u = new URL(c.webhookUrl);
-  const wsBase = (u.protocol === "https:" ? "wss://" : "ws://") + u.host;
-  const q = new URLSearchParams(u.search);
-  q.set("call", c.sid);
-  q.set("dir", "out");
-  q.set("to", c.to);
-  q.set("from", c.from);
-  const wsUrl = wsBase + "/media?" + q.toString();
-  log("caller WS →", wsUrl);
+/** Connect the simulated caller to the plugin media WS and speak. Twilio does
+ *  not rebuild the stream URL: it echoes the wss URL from the TwiML — token
+ *  and query included. So we parse it out of the webhook response. */
+function connectCaller(c: SimCall, twiml: string) {
+  const m = twiml.match(/<Stream url="([^"]+)"/);
+  if (!m) {
+    log("caller: no <Stream> in TwiML — nothing to connect");
+    return;
+  }
+  const streamUrl = m[1].replace(/&amp;/g, "&");
+  log("caller WS →", streamUrl.slice(0, 110));
   let ws: WebSocket;
   try {
-    ws = new WebSocket(wsUrl);
+    ws = new WebSocket(streamUrl);
   } catch (e) {
     log("caller WS failed:", String(e).slice(0, 120));
     return;
   }
   c.ws = ws;
+  const u = new URL(streamUrl.replace(/^ws/i, "http"));
+  const q = u.searchParams;
   let streamSid = "MS" + Math.random().toString(36).slice(2, 10);
   let chunk = 0;
   ws.addEventListener("open", () => {
@@ -232,6 +244,20 @@ function readBody(req: any): Promise<string> {
   });
 }
 
+/* Fake phone number so the tunnel supervisor can be exercised end to end.
+ * Its wiring updates land in /tmp/opencode/mock-twilio-numbers.json. */
+const NUMBER_SID = "PNmock00000000000000000000000001";
+const NUMBER = process.env.MOCK_PHONE || "+15550001234";
+const numbersFile = "/tmp/opencode/mock-twilio-numbers.json";
+const numbers: any[] = [
+  { sid: NUMBER_SID, phone_number: NUMBER, voice_url: "", status_callback: "", voice_method: "POST" },
+];
+function saveNumbers() {
+  try {
+    require("node:fs").writeFileSync(numbersFile, JSON.stringify(numbers, null, 1));
+  } catch {}
+}
+
 createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://localhost");
   const p = url.pathname;
@@ -240,7 +266,8 @@ createServer(async (req, res) => {
     res.end(JSON.stringify({ mock: "twilio", activeCalls: calls.size }));
     return;
   }
-  if (req.method !== "POST") {
+  const isNumList = req.method === "GET" && p.endsWith("/IncomingPhoneNumbers.json");
+  if (req.method !== "POST" && !isNumList) {
     res.writeHead(404).end();
     return;
   }
@@ -266,7 +293,7 @@ createServer(async (req, res) => {
     res.end(JSON.stringify({ sid, status: "queued", to: c.to, from: c.from }));
     // ring ~700 ms, then answer and fire the answer webhook
     setTimeout(async () => {
-      await postForm(c.webhookUrl, {
+      const twiml = await postForm(c.webhookUrl, {
         CallSid: sid,
         CallStatus: "in-progress",
         From: c.from,
@@ -274,7 +301,7 @@ createServer(async (req, res) => {
         Called: c.to,
         Caller: c.from,
       });
-      connectCaller(c);
+      connectCaller(c, twiml);
     }, 700);
     return;
   }
@@ -289,6 +316,34 @@ createServer(async (req, res) => {
       c.hangupBy = "rest";
       completeCall(c, "completed");
     }
+    return;
+  }
+
+  /* number wiring — used by the tunnel supervisor's re-wire pass */
+  if (p.endsWith("/IncomingPhoneNumbers.json") && req.method === "GET") {
+    const want = digitsOnly(url.searchParams.get("PhoneNumber") || "");
+    const found = numbers.filter((n) => !want || digitsOnly(n.phone_number) === want);
+    log("GET IncomingPhoneNumbers →", found.length, "match(es)");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ incoming_phone_numbers: found }));
+    return;
+  }
+  const mNum = p.match(/\/IncomingPhoneNumbers\/(PN[^/]+)\.json$/);
+  if (mNum && req.method === "POST") {
+    const n = numbers.find((x) => x.sid === mNum[1]);
+    if (!n) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: 20404, message: "mock: number not found" }));
+      return;
+    }
+    if (params.VoiceUrl !== undefined) n.voice_url = params.VoiceUrl;
+    if (params.VoiceMethod !== undefined) n.voice_method = params.VoiceMethod;
+    if (params.StatusCallback !== undefined) n.status_callback = params.StatusCallback;
+    if (params.StatusCallbackMethod !== undefined) n.status_callback_method = params.StatusCallbackMethod;
+    saveNumbers();
+    log("number wired →", n.voice_url);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(n));
     return;
   }
 
