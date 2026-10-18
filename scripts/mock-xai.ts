@@ -76,8 +76,8 @@ Bun.serve({
       const st = sockets.get(ws);
       if (!st) return;
 
-      /* ---- scripted French inbound scenario ---- */
-      if (SCENARIO === "inbound") {
+      /* ---- scripted French inbound scenario (and its variants) ---- */
+      if (SCENARIO.startsWith("inbound")) {
         const say = (obj: unknown, delay: number) =>
           setTimeout(() => {
             try {
@@ -105,6 +105,10 @@ Bun.serve({
           return;
         }
         if (t === "response.create") {
+          const nudgeInstr = m.response?.instructions ? String(m.response.instructions) : "";
+          if (nudgeInstr) {
+            try { require("node:fs").writeFileSync("/tmp/opencode/mock-xai-nudge.json", JSON.stringify({ instructions: nudgeInstr.slice(0, 200) })); } catch {}
+          }
           if (st.whisper) {
             const w = st.whisper;
             st.whisper = "";
@@ -143,6 +147,7 @@ Bun.serve({
           // Fire each scripted beat only after real time has passed in the
           // stage — wall-clock, immune to tone pacing and reconnects.
           st.n++;
+          const BYE = SCENARIO.includes("bye"); // variant: caller asks to hang up instead of leaving a message
           if (st.stage === "await_name" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
             st.stage = "hang_attempted";
             st.stageAt = Date.now();
@@ -151,6 +156,14 @@ Bun.serve({
             say({ type: "response.done" }, 120);
             say({ type: "response.output_item.done", item: { type: "function_call", call_id: "mock-hang-1", name: "hang_up_call", arguments: "{}" } }, 200);
           } else if (st.stage === "await_ask2" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
+            if (BYE) {
+              st.stage = "bye_said";
+              log("inbound: caller explicitly asks to hang up (goodbye regex case)");
+              say({ type: "conversation.item.input_audio_transcription.completed", transcript: "Non merci, je vais vous laisser. Raccroche!" }, 60);
+              say({ type: "response.done" }, 120);
+              say({ type: "response.output_item.done", item: { type: "function_call", call_id: "mock-bye-2", name: "hang_up_call", arguments: "{}" } }, 200);
+              return;
+            }
             st.stage = "await_msg";
             st.n = 0;
             st.stageAt = Date.now();
@@ -181,6 +194,12 @@ Bun.serve({
         if (fnOut && fnOut.call_id === "mock-msg-1") {
           st.stage = "wrap";
           log("inbound: voicemail finalized by bridge →", String(fnOut.output || "").slice(0, 80));
+          return;
+        }
+        if (fnOut && fnOut.call_id === "mock-bye-2") {
+          const allowed = /Call ended/i.test(String(fnOut.output || ""));
+          require("node:fs").writeFileSync("/tmp/opencode/mock-xai-bye.json", JSON.stringify({ allowed, output: String(fnOut.output || "").slice(0, 100) }));
+          log("inbound: goodbye hang_up_call →", allowed ? "ALLOWED ✓" : "REFUSED (unexpected!)");
           return;
         }
         return;

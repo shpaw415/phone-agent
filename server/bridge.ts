@@ -31,6 +31,7 @@ export type Bridge = {
   inert?: boolean; // queryless upgrade not yet identified by a "start" event
   responseActive?: boolean; // a model response is being generated
   pendingResponse?: string | null; // queued response.create (whisper/nudge/tool)
+  pendingInstructions?: string; // targeted instructions for the queued response
   lastFlowAt: number; // last moment anyone spoke (speech, transcript, agent audio)
   nudges: number; // consecutive silence prompts sent without caller reply
   hangupDenied?: boolean; // inbound hang_up_call already refused once
@@ -65,8 +66,8 @@ function buildInstructions(dir: "in" | "out", missionId?: string, params: Missio
     "\n\nLEAD THIS CALL: you drive the conversation — speak first, set the agenda, ask questions, keep it moving. " +
     "Never leave more than a few seconds of silence: if the other side goes quiet, politely prompt them and move forward. " +
     "One idea per sentence. " +
-    "A whispered note from your operator is COACHING, not words to repeat: apply it naturally in your own words. " +
-    "If a note arrives garbled or makes no sense, do NOT invent anything and do NOT end the call — ask the caller a natural question instead; another note may follow.";
+    "A whispered note from your operator is INTERNAL coaching: apply it naturally in your own words, and NEVER mention it, quote it, or allude to it to the caller — never say things like 'I can't say that'. " +
+    "If a note arrives garbled or makes no sense, silently ignore it and keep helping the caller naturally; another note may follow.";
   if (dir === "out") {
     const m = missionOf(missionId)?.mission;
     if (m)
@@ -155,13 +156,16 @@ export function xaiSend(b: Bridge, obj: unknown) {
 
 // Ask the model to speak. If a response is already being generated the request
 // is queued and flushed when it completes — this is what used to drop whispers
-// (and tool follow-ups) whenever the agent was mid-sentence.
-export function requestResponse(b: Bridge, tag: string) {
+// (and tool follow-ups) whenever the agent was mid-sentence. Optional targeted
+// instructions ride along in the response object (nudges use them to avoid
+// repeating the last sentence verbatim).
+export function requestResponse(b: Bridge, tag: string, instructions?: string) {
   if (b.responseActive) {
     b.pendingResponse = tag;
+    b.pendingInstructions = instructions;
     return;
   }
-  xaiSend(b, { type: "response.create" });
+  xaiSend(b, instructions ? { type: "response.create", response: { instructions } } : { type: "response.create" });
 }
 function toolOutput(b: Bridge, callId: string, output: string) {
   xaiSend(b, {
@@ -316,7 +320,9 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
       b.responseActive = false;
       if (b.pendingResponse) {
         b.pendingResponse = null;
-        xaiSend(b, { type: "response.create" });
+        const instr = b.pendingInstructions;
+        b.pendingInstructions = undefined;
+        xaiSend(b, instr ? { type: "response.create", response: { instructions: instr } } : { type: "response.create" });
       }
     } else if (t === "response.output_item.done" && m.item?.type === "function_call") {
       runTool(b, m.item);
@@ -487,14 +493,15 @@ function runTool(b: Bridge, item: any) {
     // INBOUND call the agent may not end the conversation on its own. Allow it
     // only after a voicemail message was taken, after the caller said goodbye,
     // or if the model insists after being corrected.
-    const goodbye = /(au revoir|bye|goodbye|bonne journée|bonne soiree|bonne soirée|merci,? au revoir)/i.test(
-      (b.rec.transcript || []).filter((t) => t.role === "caller").map((t) => t.text).join(" "),
-    );
+    const goodbye =
+      /(au revoir|bye|goodbye|bonne journée|bonne soiree|bonne soirée|raccroch\w*|termine (?:l'appel|la communication)|fin de l'appel|je te laisse|je vais (?:te|vous) laisser|ciao|à la revoyure)/i.test(
+        (b.rec.transcript || []).filter((t) => t.role === "caller").map((t) => t.text).join(" "),
+      );
     if (b.rec.direction === "in" && !b.rec.voicemail && !goodbye && !b.hangupDenied) {
       b.hangupDenied = true;
       addTurn(b, "whisper", "[raccroché refusé : l'appelant décide]");
       console.log(`[phone-agent] inbound hang_up_call refused ${b.callSid} — no goodbye, no message`);
-      toolOutput(b, item.call_id, "Refused. Do NOT end an incoming call yourself — the caller decides when it ends. If they only gave their name, ask what they need and help them. End the call ONLY once they say goodbye or right after a voicemail message was taken. Continue the conversation now.");
+      toolOutput(b, item.call_id, "Refused. Do NOT end an incoming call yourself — the caller decides when it ends. If they only gave their name, ask what they need and help them. End the call ONLY once they say goodbye or right after a voicemail message was taken. Continue the conversation now. IMPORTANT: never tell the caller you cannot hang up — if they clearly asked to end the call, say a warm goodbye and call hang_up_call again (it will go through).");
       return;
     }
     toolOutput(b, item.call_id, "Call ended.");
@@ -544,7 +551,11 @@ function startBridgeTimers(b: Bridge) {
       addTurn(b, "whisper", "[relance après silence]");
       saveBridge(b);
       console.log(`[phone-agent] silence nudge ${b.callSid} (#${b.nudges})`);
-      requestResponse(b, "nudge");
+      requestResponse(
+        b,
+        "nudge",
+        "The line has been quiet for a while. Re-engage the caller BRIEFLY with something NEW — a different question or a short useful update. NEVER repeat a sentence you already said. Speak the caller's language.",
+      );
     }
   }, 2000);
 }

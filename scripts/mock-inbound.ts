@@ -17,6 +17,7 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 
 const PORT = Number(process.argv[2] ?? 4791);
+const VARIANT = process.env.TEST_VARIANT || ""; // "bye" = caller asks to hang up instead of leaving a message
 const BASE = `http://127.0.0.1:${PORT}`;
 const CALLSID = "CAtest" + Math.random().toString(36).slice(2, 10);
 const FROM = "+14185550101";
@@ -131,8 +132,13 @@ ws.addEventListener("open", () => {
         playChunks(speak("Miguel."));
         // line 2: the actual need, a moment later
         setTimeout(() => {
-          log("caller: asking to leave a message");
-          playChunks(speak("Bonjour, est-ce que je pourrais laisser un message à Justin s'il vous plaît?"));
+          if (VARIANT === "bye") {
+            log("caller: goodbye — asks the agent to hang up");
+            playChunks(speak("Non merci, je vais vous laisser, tu peux raccrocher."));
+          } else {
+            log("caller: asking to leave a message");
+            playChunks(speak("Bonjour, est-ce que je pourrais laisser un message à Justin s'il vous plaît?"));
+          }
         }, 3500);
       }, 400);
     }
@@ -202,29 +208,37 @@ ok("latency greeting", !!firstAudioAt && firstAudioAt - t0 < 8000, firstAudioAt 
 ok("direction=in kept", rec.direction === "in", "direction=" + rec.direction);
 ok("status completed", rec.status === "completed", rec.status);
 ok("answered flag", rec.answered === true, String(rec.answered));
-ok("voicemail flag", rec.voicemail === true);
-const vmFile = rec.voicemailFile ? dataDir + "/" + rec.voicemailFile : "";
-ok("voicemail file saved", !!vmFile && existsSync(vmFile), vmFile || "none");
-if (vmFile && existsSync(vmFile)) {
-  const buf = readFileSync(vmFile);
-  ok("voicemail is RIFF/WAVE", buf.toString("ascii", 0, 4) === "RIFF", (buf.length / 1024).toFixed(1) + "KB, " + rec.voicemailSec + "s");
-  // audible? decode a few mulaw frames and look for non-silence
-  const pcm = (buf as Buffer).readInt16LE(2000);
-  ok("voicemailSec plausible", (rec.voicemailSec ?? 0) >= 2, String(rec.voicemailSec));
-}
 const detail = JSON.parse(readFileSync(dataDir + "/call-" + CALLSID + ".json", "utf8"));
 const trText = (detail.transcript || []).map((t: any) => t.text).join(" | ");
-ok("transcript has the message", /Coralie/i.test(trText) && /dix heures|demain/i.test(trText), trText.slice(0, 160));
-ok("transcript has vm turn", /message pour/i.test(trText));
-const agentText = (detail.transcript || []).filter((t: any) => t.role === "agent").map((t: any) => t.text).join(" | ");
-ok("whisper echoed into the call", /entendu/i.test(agentText) && /quatorze heures/i.test(agentText), agentText.slice(-140));
-ok("agent asked what the caller needs", /que puis-je faire/i.test(agentText), agentText.slice(0, 140));
+const agentText2 = (detail.transcript || []).filter((t: any) => t.role === "agent").map((t: any) => t.text).join(" | ");
 const hangPath = "/tmp/opencode/mock-xai-hangup.json";
 if (existsSync(hangPath)) {
   const hang = JSON.parse(readFileSync(hangPath, "utf8"));
   ok("premature hang_up_call blocked", hang.refused === true, hang.output);
   unlinkSync(hangPath);
 } else fail("no hang-up attempt marker — mock did not replay the bug case");
+if (VARIANT === "bye") {
+  const byePath = "/tmp/opencode/mock-xai-bye.json";
+  if (existsSync(byePath)) {
+    const bye = JSON.parse(readFileSync(byePath, "utf8"));
+    ok("goodbye hang_up_call allowed", bye.allowed === true, bye.output);
+    unlinkSync(byePath);
+  } else fail("no goodbye-hangup marker");
+  ok("no voicemail in bye variant", rec.voicemail !== true);
+  ok("call completed", rec.status === "completed", rec.status);
+} else {
+  ok("transcript has the message", /Coralie/i.test(trText) && /dix heures|demain/i.test(trText), trText.slice(0, 160));
+  ok("transcript has vm turn", /message pour/i.test(trText));
+  const voicemailFile = rec.voicemailFile ? dataDir + "/" + rec.voicemailFile : "";
+  ok("voicemail file saved", !!voicemailFile && existsSync(voicemailFile), voicemailFile || "none");
+  if (voicemailFile && existsSync(voicemailFile)) {
+    const buf = readFileSync(voicemailFile);
+    ok("voicemail is RIFF/WAVE", buf.toString("ascii", 0, 4) === "RIFF", (buf.length / 1024).toFixed(1) + "KB, " + rec.voicemailSec + "s");
+    ok("voicemailSec plausible", (rec.voicemailSec ?? 0) >= 2, String(rec.voicemailSec));
+  }
+  ok("whisper echoed into the call", /entendu/i.test(agentText2) && /quatorze heures/i.test(agentText2), agentText2.slice(-140));
+}
+ok("agent asked what the caller needs", /que puis-je faire/i.test(agentText2), agentText2.slice(0, 140));
 const sessPath = "/tmp/opencode/mock-xai-session.json";
 if (existsSync(sessPath)) {
   const sess = JSON.parse(readFileSync(sessPath, "utf8"));
