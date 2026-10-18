@@ -72,6 +72,7 @@ Bun.serve({
         return;
       }
       const t = String(m.type || "");
+      if (t !== "input_audio_buffer.append") log("←", t, m.call_id ?? "");
       const st = sockets.get(ws);
       if (!st) return;
 
@@ -114,10 +115,18 @@ Bun.serve({
             return;
           }
           if (st.stage === "greet" || !st.stage) {
-            st.stage = "await_ask";
+            st.stage = "await_name";
             st.stageAt = Date.now();
             log("inbound: greeting (response.create)");
             say({ type: "response.output_audio_transcript.delta", delta: "Allô! Vous êtes chez Justin, je suis son assistant." }, 60);
+            for (let i = 0; i < 5; i++) say({ type: "response.output_audio.delta", delta: tone() }, 100 + i * 100);
+            say({ type: "response.done" }, 700);
+          } else if (st.stage === "needs") {
+            // After the bridge REFUSED our hang-up: ask what the caller needs.
+            st.stage = "await_ask2";
+            st.stageAt = Date.now();
+            log("inbound: hang-up refused → asking what the caller needs");
+            say({ type: "response.output_audio_transcript.delta", delta: "Miguel, et que puis-je faire pour vous aujourd'hui?" }, 60);
             for (let i = 0; i < 5; i++) say({ type: "response.output_audio.delta", delta: tone() }, 100 + i * 100);
             say({ type: "response.done" }, 700);
           } else if (st.stage === "wrap") {
@@ -134,7 +143,14 @@ Bun.serve({
           // Fire each scripted beat only after real time has passed in the
           // stage — wall-clock, immune to tone pacing and reconnects.
           st.n++;
-          if (st.stage === "await_ask" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
+          if (st.stage === "await_name" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
+            st.stage = "hang_attempted";
+            st.stageAt = Date.now();
+            log("inbound: caller says their name → model tries hang_up_call (the bug)");
+            say({ type: "conversation.item.input_audio_transcription.completed", transcript: "Miguel" }, 60);
+            say({ type: "response.done" }, 120);
+            say({ type: "response.output_item.done", item: { type: "function_call", call_id: "mock-hang-1", name: "hang_up_call", arguments: "{}" } }, 200);
+          } else if (st.stage === "await_ask2" && st.n >= 40 && Date.now() - st.stageAt > 2500) {
             st.stage = "await_msg";
             st.n = 0;
             st.stageAt = Date.now();
@@ -150,9 +166,21 @@ Bun.serve({
           }
           return;
         }
-        if (t === "function_call_output" && m.call_id === "mock-msg-1") {
+        // The bridge sends tool results as conversation.item.create with an
+        // embedded function_call_output item (not as a top-level message).
+        const fnOut = t === "conversation.item.create" && m.item?.type === "function_call_output" ? m.item : null;
+        if (fnOut && fnOut.call_id === "mock-hang-1") {
+          const refused = /Refused/i.test(String(fnOut.output || ""));
+          require("node:fs").writeFileSync("/tmp/opencode/mock-xai-hangup.json", JSON.stringify({ refused, output: String(fnOut.output || "").slice(0, 120) }));
+          log("inbound: hang_up_call →", refused ? "BLOCKED by bridge ✓" : "ALLOWED (unexpected!): " + String(fnOut.output).slice(0, 60));
+          st.stage = "needs";
+          st.stageAt = Date.now();
+          st.n = 0;
+          return;
+        }
+        if (fnOut && fnOut.call_id === "mock-msg-1") {
           st.stage = "wrap";
-          log("inbound: voicemail finalized by bridge →", String(m.output || "").slice(0, 80));
+          log("inbound: voicemail finalized by bridge →", String(fnOut.output || "").slice(0, 80));
           return;
         }
         return;

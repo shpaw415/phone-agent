@@ -142,3 +142,9 @@ Either provider:
   "voicemail" tag, the transcript keeps the text, and a notification carries
   the message. With `auto_answer=false` the line itself is a voicemail box
   (TwiML `<Record>` → `/voicemail` webhook → same storage + notification).
+
+- **Hang-up guardrail.** On an incoming call the agent cannot end the call
+  itself until the caller said goodbye or a voicemail message was taken — the
+  first premature `hang_up_call` is refused and the model is told to keep
+  helping. Garbled whispered notes never trigger a hang-up either: the agent
+  is told to ask the caller a natural question instead of inventing.

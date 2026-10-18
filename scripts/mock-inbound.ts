@@ -122,13 +122,18 @@ ws.addEventListener("open", () => {
   log("stream started — waiting for the agent's greeting…");
   // continuous room tone like a real line (keeps the bridge fed, stays silent)
   const toneTimer = setInterval(() => { if (!speaking) sendMedia(SILENCE); }, 20);
-  // line 1: ask to leave a message, once the greeting arrived
+  // line 1: JUST the name — the exact case that used to end the call
   const askTimer = setInterval(() => {
     if (firstAudioAt) {
       clearInterval(askTimer);
       setTimeout(() => {
-        log("caller: asking to leave a message");
-        playChunks(speak("Bonjour, est-ce que je pourrais laisser un message à Justin s'il vous plaît?"));
+        log("caller: says their name");
+        playChunks(speak("Miguel."));
+        // line 2: the actual need, a moment later
+        setTimeout(() => {
+          log("caller: asking to leave a message");
+          playChunks(speak("Bonjour, est-ce que je pourrais laisser un message à Justin s'il vous plaît?"));
+        }, 3500);
       }, 400);
     }
   }, 100);
@@ -213,6 +218,13 @@ ok("transcript has the message", /Coralie/i.test(trText) && /dix heures|demain/i
 ok("transcript has vm turn", /message pour/i.test(trText));
 const agentText = (detail.transcript || []).filter((t: any) => t.role === "agent").map((t: any) => t.text).join(" | ");
 ok("whisper echoed into the call", /entendu/i.test(agentText) && /quatorze heures/i.test(agentText), agentText.slice(-140));
+ok("agent asked what the caller needs", /que puis-je faire/i.test(agentText), agentText.slice(0, 140));
+const hangPath = "/tmp/opencode/mock-xai-hangup.json";
+if (existsSync(hangPath)) {
+  const hang = JSON.parse(readFileSync(hangPath, "utf8"));
+  ok("premature hang_up_call blocked", hang.refused === true, hang.output);
+  unlinkSync(hangPath);
+} else fail("no hang-up attempt marker — mock did not replay the bug case");
 const sessPath = "/tmp/opencode/mock-xai-session.json";
 if (existsSync(sessPath)) {
   const sess = JSON.parse(readFileSync(sessPath, "utf8"));

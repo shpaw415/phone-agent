@@ -33,6 +33,7 @@ export type Bridge = {
   pendingResponse?: string | null; // queued response.create (whisper/nudge/tool)
   lastFlowAt: number; // last moment anyone spoke (speech, transcript, agent audio)
   nudges: number; // consecutive silence prompts sent without caller reply
+  hangupDenied?: boolean; // inbound hang_up_call already refused once
   voicemail?: {
     callId: string; // xAI function_call id to answer when the message is complete
     recording: boolean; // capturing caller audio (agent muted)
@@ -63,7 +64,9 @@ function buildInstructions(dir: "in" | "out", missionId?: string, params: Missio
   text +=
     "\n\nLEAD THIS CALL: you drive the conversation — speak first, set the agenda, ask questions, keep it moving. " +
     "Never leave more than a few seconds of silence: if the other side goes quiet, politely prompt them and move forward. " +
-    "Whispered notes from your operator override your current plan immediately. One idea per sentence.";
+    "One idea per sentence. " +
+    "A whispered note from your operator is COACHING, not words to repeat: apply it naturally in your own words. " +
+    "If a note arrives garbled or makes no sense, do NOT invent anything and do NOT end the call — ask the caller a natural question instead; another note may follow.";
   if (dir === "out") {
     const m = missionOf(missionId)?.mission;
     if (m)
@@ -74,6 +77,8 @@ function buildInstructions(dir: "in" | "out", missionId?: string, params: Missio
   } else {
     text +=
       "\n\nYou just answered an incoming call on this line: take charge of it. Greet briefly, ask who is calling and what they need, and steer the conversation. " +
+      "After the caller gives their name, ALWAYS ask what they need before anything else — a name alone is never a finished call. " +
+      "Never end an incoming call yourself: the caller decides when it ends (you may only end it right after taking a voicemail message or once they said goodbye). " +
       "If the user is unavailable or the caller asks to leave a message, say so in one sentence and use the take_message tool: " +
       "tell the caller to speak after the beep, then stay completely silent while they talk. " +
       "Always speak the caller's language.";
@@ -452,6 +457,7 @@ function finishVoicemail(b: Bridge, reason: string) {
 
 function runTool(b: Bridge, item: any) {
   const name = String(item.name || "");
+  console.log(`[phone-agent] tool ${name} ${b.callSid} (call_id=${item.call_id})`);
   let args: any = {};
   try { args = JSON.parse(item.arguments || "{}"); } catch {}
   if (name === "delegate_openbot") {
@@ -477,6 +483,20 @@ function runTool(b: Bridge, item: any) {
     }
     startVoicemail(b, String(item.call_id || ""));
   } else if (name === "hang_up_call") {
+    // Guardrail (real case: agent asked the caller's name, then hung up): on an
+    // INBOUND call the agent may not end the conversation on its own. Allow it
+    // only after a voicemail message was taken, after the caller said goodbye,
+    // or if the model insists after being corrected.
+    const goodbye = /(au revoir|bye|goodbye|bonne journée|bonne soiree|bonne soirée|merci,? au revoir)/i.test(
+      (b.rec.transcript || []).filter((t) => t.role === "caller").map((t) => t.text).join(" "),
+    );
+    if (b.rec.direction === "in" && !b.rec.voicemail && !goodbye && !b.hangupDenied) {
+      b.hangupDenied = true;
+      addTurn(b, "whisper", "[raccroché refusé : l'appelant décide]");
+      console.log(`[phone-agent] inbound hang_up_call refused ${b.callSid} — no goodbye, no message`);
+      toolOutput(b, item.call_id, "Refused. Do NOT end an incoming call yourself — the caller decides when it ends. If they only gave their name, ask what they need and help them. End the call ONLY once they say goodbye or right after a voicemail message was taken. Continue the conversation now.");
+      return;
+    }
     toolOutput(b, item.call_id, "Call ended.");
     b.hangupAt = Date.now();
     setTimeout(() => hangupCall(b.callSid), 1800); // let the goodbye audio flush
@@ -568,6 +588,7 @@ export function handleTwilioSocket(ws: any, params: URLSearchParams) {
     pendingResponse: null,
     lastFlowAt: Date.now(),
     nudges: 0,
+    hangupDenied: false,
     inert,
   };
   if (inert) {
