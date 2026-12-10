@@ -15,6 +15,7 @@
  * Requires scripts/mock-xai.ts running with MOCK_SCENARIO=inbound.
  */
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { createHmac } from "node:crypto";
 
 const PORT = Number(process.argv[2] ?? 4791);
 const VARIANT = process.env.TEST_VARIANT || ""; // "bye" = caller asks to hang up instead of leaving a message
@@ -22,6 +23,23 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const CALLSID = "CAtest" + Math.random().toString(36).slice(2, 10);
 const FROM = "+14185550101";
 const TO = "+12295550123";
+
+/* Verification is ON by default now: the mock must SIGN its webhook posts
+ * exactly like Twilio does (HMAC-SHA1 over publicBase + path + sorted params),
+ * using the sandbox config's public_base + auth token. */
+const SANDBOX_ID = process.env.OPEN_BOT_PLUGIN_ID || "phone-agent-test";
+let signBase = BASE;
+let authToken = "";
+try {
+  const cfg = JSON.parse(readFileSync(`${process.env.HOME}/.config/open-bot/plugin-${SANDBOX_ID}.json`, "utf8")) as any;
+  signBase = String(cfg.settings?.public_base || BASE).trim().replace(/\/+$/, "");
+  authToken = String(cfg.settings?.twilio_auth_token || cfg.vault?.["phone-agent-twilio-token"] || "").trim();
+} catch {}
+
+function twilioSignature(fullUrl: string, params: Record<string, string>): string {
+  const data = Object.keys(params).sort().reduce((acc, k) => acc + k + params[k], fullUrl);
+  return createHmac("sha1", authToken).update(data).digest("base64");
+}
 
 function log(...a: unknown[]) {
   console.log("[mock-inbound]", ...a);
@@ -71,9 +89,14 @@ function speak(text: string): string[] {
 const SILENCE = Buffer.alloc(160, 0xff).toString("base64"); // mulaw zero
 
 async function postForm(path: string, params: Record<string, string>): Promise<string> {
+  if (!authToken) fail("no twilio_auth_token in the sandbox config — cannot sign the webhook (verification is on by default)");
+  const headers: Record<string, string> = {
+    "content-type": "application/x-www-form-urlencoded",
+    "x-twilio-signature": twilioSignature(signBase + path, params),
+  };
   const res = await fetch(BASE + path, {
     method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
+    headers,
     body: new URLSearchParams(params).toString(),
   });
   if (res.status !== 200) fail(path + " → HTTP " + res.status);

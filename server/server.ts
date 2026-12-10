@@ -7,14 +7,14 @@ import type { CallRec } from "./core.ts";
 // @ts-ignore — bin name when installed, sibling name in a checkout
 const core = await import("./ob-plugin-phone-agent-core.ts").catch(() => import("./core.ts"));
 const {
-  PLUGIN_ID, PORT, DATA_DIR, conf, telConf, loadConfig, loadCalls, loadDetail, loadMissions,
-  readTunnelState, saveDetail, upsertSummary, finalizeFromStatus, TERMINAL,
+  PLUGIN_ID, PORT, DATA_DIR, conf, telConf, loadConfig, loadCalls, loadDetail,
+  readTunnelState, saveDetail, upsertSummary, finalizeFromStatus, reconcileMissions, TERMINAL,
   DEFAULT_MODEL, DEFAULT_VOICE, hookSigned, formParams, twiml, xmlAttr,
-  streamUrl, mediaToken, runCli, spawnWorker, binCmd, notify, json,
+  streamUrl, mediaToken, runCli, binCmd, notify, json,
 } = core;
 // @ts-ignore — same dual-path rule for the bridge module
 const B = await import("./ob-plugin-phone-agent-bridge.ts").catch(() => import("./bridge.ts"));
-const { bridges, handleTwilioSocket, onTwilioMessage, closeBridge, addTurn, saveBridge, xaiSend, requestResponse, pollDelegations, prewarmToken } = B;
+const { bridges, handleTwilioSocket, onTwilioMessage, closeBridge, addTurn, saveBridge, xaiSend, requestResponse, pollDelegations, prewarmCall } = B;
 
 /* UI: bundled at install (OPEN_BOT_PAGE_UI); checkouts rebuild it at startup. */
 
@@ -161,7 +161,7 @@ const server = Bun.serve({
     if (apiPath.startsWith("/api/") && !apiAuthed(req)) return json({ error: "unauthorized" }, 401);
     if (apiPath === "/api/status" || apiPath === "/api/settings") return apiStatus();
     if (apiPath === "/api/calls") return json({ call: loadDetail(url.searchParams.get("full") || "") , calls: loadCalls().slice(-60).reverse() });
-    if (apiPath === "/api/missions") return json({ missions: loadMissions().slice(-60).reverse() });
+    if (apiPath === "/api/missions") return json({ missions: reconcileMissions().slice(-60).reverse() });
     if (apiPath === "/api/i18n") return json({ langs: I18N ?? {} });
 
     if (apiPath === "/api/missions/place" && req.method === "POST") {
@@ -210,14 +210,14 @@ const server = Bun.serve({
               `<Record playBeep="true" maxLength="120" method="POST" action="${xmlAttr(c.publicBase + "/" + hookProvider + "/voicemail")}"/>` +
               '<Say language="en-US">No message was recorded. Goodbye.</Say><Hangup/>',
           );
-        prewarmToken(callSid); // mint the speech-model secret while the phone still rings
+        prewarmCall(callSid, "in"); // mint the secret AND open the speech session while the phone still rings
         return twiml(
-          `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "in", from: params.From || "", to: params.To || "" }))}"/>` +
+          `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "in", from: params.From || "", to: params.To || "" }))}">` +
             `<Parameter name="callSid" value="${xmlAttr(callSid)}"/>` +
             `<Parameter name="dir" value="in"/>` +
             `<Parameter name="from" value="${xmlAttr(params.From || "")}"/>` +
             `<Parameter name="to" value="${xmlAttr(params.To || "")}"/>` +
-            `</Connect>`,
+            `</Stream></Connect>`,
         );
       }
 
@@ -240,13 +240,13 @@ const server = Bun.serve({
           saveDetail(prev);
           upsertSummary(prev);
         }
-        prewarmToken(callSid);
+        prewarmCall(callSid, "out", missionId);
         return twiml(
-          `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "out", mission: missionId ?? "" }))}"/>` +
+          `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "out", mission: missionId ?? "" }))}">` +
             `<Parameter name="callSid" value="${xmlAttr(callSid)}"/>` +
             `<Parameter name="dir" value="out"/>` +
             (missionId ? `<Parameter name="mission" value="${xmlAttr(missionId)}"/>` : "") +
-            `</Connect>`,
+            `</Stream></Connect>`,
         );
       }
 
@@ -288,12 +288,14 @@ const server = Bun.serve({
       }
 
       if (p.endsWith("/status") && req.method === "POST") {
-        finalizeFromStatus(callSid, params.CallStatus || "", Math.round(Number(params.CallDuration ?? 0)), url.searchParams.get("mission") || undefined);
-        const rec = loadDetail(callSid);
-        if (rec && TERMINAL.has(rec.status)) {
-          closeBridge(callSid, "status " + rec.status);
-          if (rec.missionId) setTimeout(() => spawnWorker(["report", callSid]), 800);
-          else if (rec.direction === "in" && !rec.answered && !rec.voicemail) notify("Phone agent", `Missed incoming call from ${rec.from ?? "unknown"}.`);
+        const status = params.CallStatus || "";
+        // Flush the bridge before persisting the authoritative provider status.
+        if (TERMINAL.has(status)) closeBridge(callSid, "status " + status);
+        const report = finalizeFromStatus(callSid, status, Math.round(Number(params.CallDuration ?? NaN)), url.searchParams.get("mission") || undefined);
+        if (report) notify("Phone agent", report.slice(0, 180));
+        if (TERMINAL.has(status)) {
+          const rec = loadDetail(callSid);
+          if (rec?.direction === "in" && !rec.answered && !rec.voicemail) notify("Phone agent", `Missed incoming call from ${rec.from ?? "unknown"}.`);
         }
         return twiml("");
       }

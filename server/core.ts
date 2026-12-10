@@ -354,35 +354,55 @@ export async function runCli(name: "call" | "hangup", args: string[]): Promise<a
 /* ---------------- call finalization (status callback) ---------------- */
 
 export const TERMINAL = new Set(["completed", "busy", "failed", "no-answer", "canceled"]);
+const pendingMission = (m: Mission) => ["queued", "ringing", "in-progress"].includes(m.status);
+
+function settleMission(m: Mission, call: Pick<CallRec, "callSid" | "status" | "endedAt" | "transcript">): boolean {
+  if (!pendingMission(m) || (m.callSid && m.callSid !== call.callSid)) return false;
+  m.callSid = call.callSid;
+  m.status = call.status === "completed" ? "done" : call.status === "no-answer" || call.status === "busy" ? "no_answer" : call.status;
+  m.endedAt ||= call.endedAt || new Date().toISOString();
+  const hasTranscript = call.transcript?.some((turn) => turn.role !== "whisper" && turn.text.trim());
+  m.report ||= `Call ended (${call.status}). Delivery ${call.status === "completed" ? "unknown: the call status does not confirm delivery." : "not verified."}` +
+    (hasTranscript ? " See the call transcript for what was said." : " No call transcript is available.");
+  return true;
+}
+
+export function reconcileMissions(): Mission[] {
+  const missions = loadMissions();
+  if (!missions.some(pendingMission)) return missions;
+  const calls = loadCalls().filter((c) => c.direction === "out" && c.endedAt && TERMINAL.has(c.status));
+  let changed = false;
+  for (const m of missions.filter(pendingMission)) {
+    const call = calls.find((c) => (m.callSid ? c.callSid === m.callSid : c.missionId === m.id) && (!c.missionId || c.missionId === m.id));
+    if (call) changed = settleMission(m, { ...call, transcript: loadDetail(call.callSid)?.transcript }) || changed;
+  }
+  if (changed) saveMissions(missions);
+  return missions;
+}
+
 export function finalizeFromStatus(callSid: string, callStatus: string, duration: number, missionId?: string) {
+  if (!callSid || !callStatus) return;
+  const terminal = TERMINAL.has(callStatus);
   const brief = loadCalls().find((c) => c.callSid === callSid);
   const detail = loadDetail(callSid) ?? (brief ? { ...brief, transcript: [] } : null);
-  if (!detail) {
-    // No local record (server restarted mid-call): at least settle the mission.
-    if (missionId && TERMINAL.has(callStatus)) {
-      const missions = loadMissions();
-      const m = missions.find((x) => x.id === missionId);
-      if (m && !m.endedAt) {
-        m.status = "failed";
-        m.endedAt = new Date().toISOString();
-        m.report = `Call ended (${callStatus}) but the agent never joined the line (no media stream connected — answered and hung up instantly, or the stream failed).`;
-        writeJsonFile("missions.json", missions.slice(-500));
-      }
+  if (detail && (terminal || !detail.endedAt)) {
+    detail.status = detail.endedAt && TERMINAL.has(detail.status) ? detail.status : callStatus;
+    if (missionId && !detail.missionId && detail.direction === "out") detail.missionId = missionId;
+    if (terminal) {
+      detail.endedAt ||= new Date().toISOString();
+      if (Number.isFinite(duration) && duration >= 0) detail.durationSec = duration;
+      detail.answered = detail.status === "completed" || detail.answered === true;
+      saveDetail(detail);
     }
-    return;
-  }
-  detail.status = callStatus;
-  // Status URL query carries the mission — trust it if the record lost it.
-  if (missionId && !detail.missionId) detail.missionId = missionId;
-  if (TERMINAL.has(callStatus)) {
-    detail.endedAt = detail.endedAt || new Date().toISOString();
-    if (duration > 0) detail.durationSec = duration;
-    detail.answered = (detail.durationSec ?? 0) >= 5;
-    saveDetail(detail);
-    upsertSummary(detail);
-  } else {
     upsertSummary(detail);
   }
+  if (!terminal || detail?.direction === "in") return;
+  const missions = loadMissions();
+  const linkedId = detail?.missionId || missionId;
+  const m = linkedId ? missions.find((x) => x.id === linkedId) : missions.find((x) => x.callSid === callSid);
+  if (!m || !settleMission(m, detail ?? { callSid, status: callStatus })) return;
+  saveMissions(missions);
+  return m.report;
 }
 export function notify(title: string, body: string) {
   try {

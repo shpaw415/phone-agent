@@ -8,7 +8,7 @@ const {
   MAX_CALL_SEC, DEFAULT_MODEL, DEFAULT_VOICE, DATA_DIR,
   conf, loadMissions, loadDetail, readJson, upsertSummary, writeJsonFile, saveDetail,
   mulawToPcm, pcmToMulawB64, upsample3, downsample3, pcmToB64, b64ToPcm, notify,
-  hangupCall, spawnWorker, spawnDetachedThread, dropCallRecords,
+  hangupCall, spawnWorker, spawnDetachedThread, dropCallRecords, TERMINAL,
 } = core;
 
 export type Bridge = {
@@ -29,12 +29,16 @@ export type Bridge = {
   startedAt: number;
   timer: ReturnType<typeof setInterval> | null;
   inert?: boolean; // queryless upgrade not yet identified by a "start" event
-  responseActive?: boolean; // a model response is being generated
-  pendingResponse?: string | null; // queued response.create (whisper/nudge/tool)
-  pendingInstructions?: string; // targeted instructions for the queued response
+   responseActive?: boolean; // a model response is being generated
+   pendingResponse?: string | null; // queued response.create (whisper/nudge/tool)
+   pendingInstructions?: string; // targeted instructions for the queued response
+   sessionReady?: boolean; // xAI confirmed session.created — opener may fire
+   openerPending?: boolean; // greeting queued until the session exists
+   fireOpener?: () => void; // sends the queued greeting exactly once
   lastFlowAt: number; // last moment anyone spoke (speech, transcript, agent audio)
-  nudges: number; // consecutive silence prompts sent without caller reply
-  hangupDenied?: boolean; // inbound hang_up_call already refused once
+   nudges: number; // consecutive silence prompts sent without caller reply
+   hangupDenied?: boolean; // inbound hang_up_call already refused once
+   warm?: boolean; // pre-opened during ringing — no media socket bound yet
   voicemail?: {
     callId: string; // xAI function_call id to answer when the message is complete
     recording: boolean; // capturing caller audio (agent muted)
@@ -281,9 +285,19 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
     for (const chunk of b.queuedIn.splice(0, 300)) xaiSend(b, { type: "input_audio_buffer.append", audio: chunk });
     // The agent speaks FIRST (greeting on inbound, opener on outbound) instead of
     // waiting for the caller to finish a turn — this was the bulk of the 12-20 s
-    // dead air before the first spoken word.
-    b.lastFlowAt = Date.now();
-    xaiSend(b, { type: "response.create" });
+    // dead air before the first spoken word. The opener may only fire once the
+    // session exists: sent alongside session.update it used to be dropped
+    // silently and the agent stayed mute until the caller spoke (or the 15 s
+    // silence nudge). Fallback timer keeps odd builds working.
+    b.sessionReady = false;
+    b.openerPending = true;
+    b.fireOpener = () => {
+      if (!b.openerPending || !b.streamSid) return;
+      b.openerPending = false;
+      b.lastFlowAt = Date.now();
+      xaiSend(b, { type: "response.create" });
+    };
+    setTimeout(b.fireOpener, 2500);
   });
   ws.addEventListener("message", (ev: MessageEvent) => {
     let m: any;
@@ -293,7 +307,7 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
       const audio = String(m.delta || m.audio || "");
       // Voicemail mode: the agent is muted — its scripted replies must not
       // play over the caller's message. The beep is sent by the bridge itself.
-      if (audio && b.streamSid && !b.voicemail) {
+      if (audio && b.streamSid && b.twilio && !b.voicemail) {
         b.responseActive = true; // defensive: some builds skip response.created
         b.lastFlowAt = Date.now();
         b.twilio.send(JSON.stringify({ event: "media", streamSid: b.streamSid, media: { payload: pcmToMulawB64(downsample3(b64ToPcm(audio))) } }));
@@ -312,6 +326,9 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
         b.agentBuf = (b.agentBuf + d).slice(-4000);
         b.saveDirty = true;
       }
+    } else if (t === "session.created" || t === "session.updated") {
+      b.sessionReady = true;
+      if (b.fireOpener) b.fireOpener();
     } else if (t === "response.created" || t === "response.started") {
       b.responseActive = true;
     } else if (t === "response.done" || t === "response.completed") {
@@ -344,7 +361,9 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
     b.xaiReady = false;
     // Socket died mid-call — re-mint and reconnect; buffered caller audio keeps
     // queueing. Call-end paths remove the bridge first (no dead-call retries).
-    if (bridges.get(b.callSid) === b && b.rec.status === "in-progress") {
+    // A warm (pre-ringing) session is left dead: pickup re-opens fresh via the
+    // media handler if this one never came alive.
+    if (!b.warm && bridges.get(b.callSid) === b && b.rec.status === "in-progress") {
       if (b.xaiTries < 3) {
         addTurn(b, "whisper", "(speech model reconnecting…)");
         setTimeout(() => {
@@ -521,6 +540,11 @@ export function closeBridge(callSid: string, reason: string) {
   if (t) { clearTimeout(t); vmTimers.delete(callSid); }
   if (b.voicemail) finishVoicemail(b, "call ended"); // never lose a message to a hangup
   try { b.xai?.close(); } catch {}
+  if (b.warm) {
+    // Pre-ringing session closed (no-answer status or stop): nothing recorded.
+    console.log(`[phone-agent] warm bridge dropped ${callSid}: ${reason}`);
+    return;
+  }
   if (b.inert) {
     // Never identified: nothing recorded, nothing to persist.
     console.log(`[phone-agent] inert socket dropped ${callSid}: ${reason}`);
@@ -543,7 +567,7 @@ function startBridgeTimers(b: Bridge) {
     // window), the agent takes the initiative and re-engages. Capped at 3
     // consecutive prompts so a dead line never turns into a loop.
     if (
-      b.xaiReady && !b.voicemail && !b.responseActive && b.nudges < 3 &&
+      b.xaiReady && !b.voicemail && !b.responseActive && b.nudges < 3 && b.streamSid &&
       Date.now() - b.startedAt > 15000 && Date.now() - b.lastFlowAt > 9000
     ) {
       b.nudges++;
@@ -560,11 +584,69 @@ function startBridgeTimers(b: Bridge) {
   }, 2000);
 }
 
+// Pre-open the speech session while the phone still rings: the token mint
+// (prewarmToken), the xAI websocket handshake and session.update all complete
+// before pickup, so the first spoken word lands ~2-4 s sooner. The bridge sits
+// in `bridges` with no media socket; the socket open (or the "start" event)
+// adopts it. Fire-and-forget — never delay the TwiML webhook response.
+export function prewarmCall(callSid: string, dir: "in" | "out", missionId?: string) {
+  if (!callSid || callSid === "unknown" || bridges.has(callSid)) return;
+  const prev = loadDetail(callSid);
+  // Only a signature-verified webhook record may warm a session.
+  if (!prev || TERMINAL.has(prev.status)) return;
+  const mId = missionId ?? prev.missionId;
+  const b: Bridge = {
+    twilio: undefined,
+    streamSid: "",
+    callSid,
+    dir,
+    missionId: mId,
+    params: missionParams(mId),
+    xaiReady: false,
+    xaiTries: 0,
+    queuedIn: [],
+    rec: prev,
+    agentBuf: "",
+    saveDirty: false,
+    delegations: new Map(),
+    startedAt: Date.now(),
+    timer: null,
+    responseActive: false,
+    pendingResponse: null,
+    lastFlowAt: Date.now(),
+    nudges: 0,
+    hangupDenied: false,
+    warm: true,
+  };
+  bridges.set(callSid, b);
+  prewarmToken(callSid).then(() => {
+    if (bridges.get(callSid) === b && !b.twilio && !b.xaiReady) openXai(b);
+  });
+}
+
 export function handleTwilioSocket(ws: any, params: URLSearchParams) {
   const callSid = params.get("call") || "unknown";
   const dir = params.get("dir") === "in" ? "in" : "out";
   // Queryless upgrade (edge builds strip the wss query): stay INERT until "start".
   const inert = callSid === "unknown";
+  if (!inert) {
+    // A bridge pre-warmed during ringing is adopted, not rebuilt — skipping the
+    // post-pickup session setup is the whole point of prewarmCall.
+    const warm = bridges.get(callSid);
+    if (warm && !warm.twilio) {
+      warm.twilio = ws;
+      warm.warm = false;
+      warm.xaiTries = 0;
+      warm.startedAt = Date.now(); // ringing time must not count as call time
+      warm.lastFlowAt = Date.now();
+      warm.rec.answered = true;
+      warm.saveDirty = true;
+      if (!warm.timer) startBridgeTimers(warm);
+      saveBridge(warm, true);
+      console.log(`[phone-agent] warm bridge adopted ${callSid}`);
+      return;
+    }
+  }
   const prev = inert ? null : loadDetail(callSid);
   // The outbound webhook already bound callSid → mission; fall back to it.
   const missionId = params.get("mission") || prev?.missionId || undefined;
@@ -624,6 +706,21 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
     const mp = m.start?.customParameters ?? {};
     const callSid = String(m.start?.callSid || mp.callSid || "unknown");
     let b = bridges.get(callSid);
+    if (b && !b.twilio) {
+      // Warm bridge (pre-opened during ringing) reaching "start" without a
+      // socket open: bind this socket and restart the clocks at pickup.
+      b.twilio = ws;
+      if (ws.data) ws.data.callSid = callSid;
+      b.warm = false;
+      b.xaiTries = 0;
+      b.startedAt = Date.now();
+      b.lastFlowAt = Date.now();
+      b.rec.answered = true;
+      if (!b.timer) startBridgeTimers(b);
+      b.saveDirty = true;
+      saveBridge(b, true);
+      console.log(`[phone-agent] warm bridge adopted at start ${callSid}`);
+    }
     if (!b) {
       // Query was stripped: adopt the "unknown" bridge, re-key to the real callSid.
       const altKey = ws.data?.callSid && bridges.has(ws.data.callSid) ? ws.data.callSid : "unknown";
@@ -639,7 +736,16 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
       // The /voice or /outbound webhook pre-created the disk record — it is
       // authoritative for binding: a queryless upgrade defaults dir="out" and
       // used to mislabel every incoming call as outgoing in the call log.
+      // The record is ONLY created by a signature-verified webhook, so its
+      // presence is the trust anchor for queryless starts: no record (or a
+      // finished call) means this "start" was not preceded by a real, verified
+      // webhook — refuse rather than mint an xAI session for a stranger.
       const prevDisk = loadDetail(callSid);
+      if (!prevDisk || TERMINAL.has(prevDisk.status) || prevDisk.ended) {
+        console.log(`[phone-agent] media start for ${callSid}: no verified webhook record — refusing`);
+        try { ws.close(); } catch {}
+        return;
+      }
       if (prevDisk) {
         b.rec.direction = prevDisk.direction;
         b.dir = prevDisk.direction;
@@ -669,6 +775,10 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
     if (!b.rec.from && mp.from) b.rec.from = String(mp.from);
     if (!b.rec.to && mp.to) b.rec.to = String(mp.to);
     b.saveDirty = true;
+    // First word: the greeting/opener fires as soon as BOTH the session exists
+    // and a stream can carry it — whichever lands last.
+    if (b.sessionReady) b.fireOpener?.();
+    else if (b.openerPending) setTimeout(() => b.fireOpener?.(), 2500);
   } else if (ev === "media") {
     const b = bridges.get(ws.data?.callSid);
     if (!b) return;
