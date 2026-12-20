@@ -8,7 +8,7 @@ const {
   MAX_CALL_SEC, DEFAULT_MODEL, DEFAULT_VOICE, DATA_DIR,
   conf, loadMissions, loadDetail, readJson, upsertSummary, writeJsonFile, saveDetail,
   mulawToPcm, pcmToMulawB64, upsample3, downsample3, pcmToB64, b64ToPcm, notify,
-  hangupCall, spawnWorker, spawnDetachedThread, dropCallRecords, TERMINAL,
+  hangupCall, spawnWorker, spawnDetachedThread, dropCallRecords, TERMINAL, mediaToken,
 } = core;
 
 export type Bridge = {
@@ -39,6 +39,7 @@ export type Bridge = {
    nudges: number; // consecutive silence prompts sent without caller reply
    hangupDenied?: boolean; // inbound hang_up_call already refused once
    warm?: boolean; // pre-opened during ringing — no media socket bound yet
+   queryT?: string; // media token from the wss upgrade query (compat path)
   voicemail?: {
     callId: string; // xAI function_call id to answer when the message is complete
     recording: boolean; // capturing caller audio (agent muted)
@@ -53,6 +54,9 @@ export type Bridge = {
 
 export const bridges = new Map<string, Bridge>(); // by callSid
 const vmTimers = new Map<string, ReturnType<typeof setTimeout>>(); // voicemail grace windows
+// Media tokens already burned by an accepted start: one stream per call — a
+// replayed start (same token, or even the same socket identity) is refused.
+const usedStarts = new Map<string, number>();
 
 function missionOf(missionId?: string) {
   return missionId ? loadMissions().find((x) => x.id === missionId) : undefined;
@@ -152,6 +156,15 @@ export function saveBridge(b: Bridge, force = false) {
   saveDetail(b.rec);
   upsertSummary(b.rec);
 }
+/** Persist a bridge update only while the bridge is still live in the map:
+ *  a dropped bridge (terminal status callback, warm drop, re-key replacement)
+ *  must never let an in-flight async failure resurrect its stale record over
+ *  a settled terminal one — that used to turn finished calls back into
+ *  phantom "ringing" entries (the stuck-state class of marketplace report
+ *  c3198113). */
+function saveBridgeIfLive(b: Bridge) {
+  if (bridges.get(b.callSid) === b) saveBridge(b, true);
+}
 export function xaiSend(b: Bridge, obj: unknown) {
   try {
     b.xai?.send(JSON.stringify(obj));
@@ -224,7 +237,7 @@ function openXai(b: Bridge) {
   if (!c.xaiKey) {
     b.rec.error = "No xAI API key configured — the agent could not start.";
     addTurn(b, "agent", "(no xAI key — agent offline)");
-    saveBridge(b, true);
+    saveBridgeIfLive(b);
     return;
   }
   const pre = minted.get(b.callSid);
@@ -245,14 +258,14 @@ function openXai(b: Bridge) {
       const token = String(j?.value ?? j?.token ?? j?.client_secret?.value ?? j?.client_secret?.token ?? j?.ephemeral_token ?? j?.secret ?? "");
       if (!token) {
         b.rec.error = "xAI token mint failed (" + res.status + "): " + String(text).slice(0, 160);
-        saveBridge(b, true);
+        saveBridgeIfLive(b);
         return;
       }
       connectXai(b, c, token);
     })
     .catch((e) => {
       b.rec.error = "xAI token mint error: " + String(e).slice(0, 160);
-      saveBridge(b, true);
+      saveBridgeIfLive(b);
     });
 }
 
@@ -267,7 +280,7 @@ function connectXai(b: Bridge, c: ReturnType<typeof conf>, token: string) {
     ws = new WebSocket(`${wsBase}/v1/realtime?model=${encodeURIComponent(b.params.model || DEFAULT_MODEL)}`, ["xai-client-secret." + token]);
   } catch (e) {
     b.rec.error = "xAI websocket failed: " + String(e).slice(0, 160);
-    saveBridge(b, true);
+    saveBridgeIfLive(b);
     return;
   }
   b.xai = ws;
@@ -524,7 +537,6 @@ function runTool(b: Bridge, item: any) {
       return;
     }
     toolOutput(b, item.call_id, "Call ended.");
-    b.hangupAt = Date.now();
     setTimeout(() => hangupCall(b.callSid), 1800); // let the goodbye audio flush
   } else {
     toolOutput(b, item.call_id, `Unknown tool: ${name}`);
@@ -535,6 +547,7 @@ export function closeBridge(callSid: string, reason: string) {
   const b = bridges.get(callSid);
   if (!b) return;
   bridges.delete(callSid);
+  if (TERMINAL.has(b.rec.status)) usedStarts.delete(callSid); // terminal call: trust state, free the map
   if (b.timer) clearInterval(b.timer);
   const t = vmTimers.get(callSid);
   if (t) { clearTimeout(t); vmTimers.delete(callSid); }
@@ -637,6 +650,7 @@ export function handleTwilioSocket(ws: any, params: URLSearchParams) {
       warm.twilio = ws;
       warm.warm = false;
       warm.xaiTries = 0;
+      warm.queryT = params.get("t") || undefined;
       warm.startedAt = Date.now(); // ringing time must not count as call time
       warm.lastFlowAt = Date.now();
       warm.rec.answered = true;
@@ -683,6 +697,7 @@ export function handleTwilioSocket(ws: any, params: URLSearchParams) {
     nudges: 0,
     hangupDenied: false,
     inert,
+    queryT: params.get("t") || undefined,
   };
   if (inert) {
     bridges.set(callSid, b);
@@ -694,7 +709,8 @@ export function handleTwilioSocket(ws: any, params: URLSearchParams) {
   bridges.set(callSid, b);
   startBridgeTimers(b);
   saveBridge(b, true);
-  openXai(b);
+  // Session open moved to the authenticated "start": an upgrade alone creates
+  // nothing (the warm path pre-opened it at webhook time instead).
   console.log(`[phone-agent] bridge open ${callSid} dir=${dir} mission=${missionId ?? "-"}`);
 }
 
@@ -706,6 +722,22 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
     const mp = m.start?.customParameters ?? {};
     const callSid = String(m.start?.callSid || mp.callSid || "unknown");
     let b = bridges.get(callSid);
+    // One-use, call-bound media token: it rides the TwiML <Parameter name="t">,
+    // so even query-stripped upgrades carry it in the start event. Missing,
+    // used or foreign tokens refuse the stream before anything binds or mints.
+    const provided = String(mp.t ?? b?.queryT ?? "");
+    if (!callSid || callSid === "unknown" || usedStarts.has(callSid) || provided !== mediaToken(callSid)) {
+      console.log(`[phone-agent] media start for ${callSid || "unknown"}: missing/used/foreign media token — refusing`);
+      try { ws.close(1008, "unauthenticated stream"); } catch {}
+      return;
+    }
+    if (b && b.twilio && b.twilio !== ws) {
+      // A live call already streams on another socket: a second start can only
+      // be a replay trying to hijack or close it.
+      console.log(`[phone-agent] media start for ${callSid}: call already streaming — refusing replay`);
+      try { ws.close(1008, "call already streaming"); } catch {}
+      return;
+    }
     if (b && !b.twilio) {
       // Warm bridge (pre-opened during ringing) reaching "start" without a
       // socket open: bind this socket and restart the clocks at pickup.
@@ -743,7 +775,7 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
       const prevDisk = loadDetail(callSid);
       if (!prevDisk || TERMINAL.has(prevDisk.status) || prevDisk.ended) {
         console.log(`[phone-agent] media start for ${callSid}: no verified webhook record — refusing`);
-        try { ws.close(); } catch {}
+        try { ws.close(1008, "no verified webhook record"); } catch {}
         return;
       }
       if (prevDisk) {
@@ -754,7 +786,6 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
         if (!b.rec.from && prevDisk.from) b.rec.from = prevDisk.from;
         if (prevDisk.startedAt) b.rec.startedAt = prevDisk.startedAt;
       }
-      if (mp.dir === "in" || mp.dir === "out") b.dir = mp.dir;
       b.missionId = b.missionId || b.rec.missionId;
       bridges.set(callSid, b);
       b.saveDirty = true;
@@ -764,14 +795,18 @@ export function onTwilioMessage(ws: any, raw: string | Buffer) {
         b.inert = false;
         b.rec.answered = true; // media connected — the status webhook refines this later
         startBridgeTimers(b);
-        openXai(b);
       }
       saveBridge(b, true);
       console.log(`[phone-agent] bridge re-keyed to ${callSid} (was "${altKey}")`);
     }
+    usedStarts.set(callSid, Date.now());
+    if (usedStarts.size > 2000) for (const [k, at] of usedStarts) if (Date.now() - at > 12 * 3600_000) usedStarts.delete(k);
+    if (!b.xai) openXai(b); // pre-opened on the warm path; mint/consume happens here otherwise
     b.streamSid = String(m.start?.streamSid || "");
-    if (!b.missionId && mp.mission) b.missionId = String(mp.mission);
-    if (!b.rec.missionId && b.missionId) b.rec.missionId = b.missionId;
+    // The disk record is authoritative: a start cannot re-label the call's
+    // direction or bolt a foreign mission onto it.
+    if (b.rec.direction === "out" && !b.missionId && mp.mission) b.missionId = String(mp.mission);
+    if (b.rec.direction === "out" && !b.rec.missionId && b.missionId) b.rec.missionId = b.missionId;
     if (!b.rec.from && mp.from) b.rec.from = String(mp.from);
     if (!b.rec.to && mp.to) b.rec.to = String(mp.to);
     b.saveDirty = true;

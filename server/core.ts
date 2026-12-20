@@ -117,6 +117,8 @@ export type CallRec = {
   voicemail?: boolean; // a message was taken for the user
   voicemailSec?: number;
   voicemailFile?: string; // wav/mp3 saved in DATA_DIR
+  ended?: boolean; // ended locally (e.g. by the hangup tool) before the provider status lands
+  endedBy?: string;
   transcript?: Turn[];
 };
 export type MissionParams = { model?: string; voice?: string; instructions?: string; capabilities?: string };
@@ -252,16 +254,23 @@ export function hangupCall(callSid: string): Promise<{ status: number; json: any
   return telApi(`/Calls/${encodeURIComponent(callSid)}.json`, { Status: "completed" });
 }
 
-// Webhook signature: HMAC-SHA1 over rebuilt public URL + sorted params.
+// Webhook signature: HMAC-SHA1 over rebuilt public URL + sorted params,
+// verified against the URL-PATH provider's OWN credentials — per-mission
+// provider overrides (--phone-provider) send cross-provider webhooks that
+// must verify, never against the active provider's key.
 export function hookSigned(req: Request, params: Record<string, string>, provider: "twilio" | "signalwire"): boolean {
-  const c = conf();
+  const { settings: s, vault: v } = loadConfig();
+  const set = s ?? {}, val = v ?? {};
+  const t = telConf({ ...set, phone_provider: provider }, val);
   const sig = req.headers.get(provider === "signalwire" ? "x-signalwire-signature" : "x-twilio-signature") || "";
-  const key = provider === "signalwire" ? c.tel.signingKey : c.tel.token;
-  if (!sig || !key || !c.publicBase) return false;
+  const key = provider === "signalwire" ? t.signingKey : t.token;
+  if (!sig || !key) return false;
+  const publicBase = String(set.public_base ?? "").trim().replace(/\/+$/, "");
+  if (!publicBase) return false;
   const url = new URL(req.url);
   const idx = url.pathname.indexOf(`/${PLUGIN_ID}/`);
   const pluginPath = (idx >= 0 ? url.pathname.slice(idx + PLUGIN_ID.length + 1) : url.pathname).replace(/^\/+/, "");
-  const full = c.publicBase.replace(/\/+$/, "") + "/" + pluginPath + (url.search || "");
+  const full = publicBase + "/" + pluginPath + (url.search || "");
   const data = Object.keys(params).sort().reduce((acc, k) => acc + k + params[k], full);
   return sig === createHmac("sha1", key).update(data).digest("base64");
 }
@@ -288,10 +297,13 @@ function mediaSecret(): string {
   const c = conf();
   return c.xaiKey || c.tel.token || c.tel.signingKey || "";
 }
-export function mediaToken(call: string, dir: string, mission: string): string {
+export function mediaToken(call: string, _dir?: string, _mission?: string): string {
   const s = mediaSecret();
   if (!s) return "";
-  return createHmac("sha256", s).update(`${call}:${dir}:${mission}`).digest("hex").slice(0, 32);
+  // Call-bound only: dir/mission binding comes from the trusted disk record,
+  // and the FULL digest rides as a <Parameter> so it survives query-stripping
+  // edges (the upgrade-query copy stays for direct probes).
+  return createHmac("sha256", s).update(String(call)).digest("hex");
 }
 export function streamUrl(extra: Record<string, string>): string {
   const c = conf();
@@ -370,11 +382,24 @@ function settleMission(m: Mission, call: Pick<CallRec, "callSid" | "status" | "e
 export function reconcileMissions(): Mission[] {
   const missions = loadMissions();
   if (!missions.some(pendingMission)) return missions;
-  const calls = loadCalls().filter((c) => c.direction === "out" && c.endedAt && TERMINAL.has(c.status));
+  // Terminal status alone proves the call is over: a stream close marks an
+  // outbound call "completed" without endedAt when the provider status
+  // callback is lost (stale tunnel, rejected signature, restart mid-call).
+  const calls = loadCalls().filter((c) => c.direction === "out" && TERMINAL.has(c.status));
   let changed = false;
   for (const m of missions.filter(pendingMission)) {
     const call = calls.find((c) => (m.callSid ? c.callSid === m.callSid : c.missionId === m.id) && (!c.missionId || c.missionId === m.id));
-    if (call) changed = settleMission(m, { ...call, transcript: loadDetail(call.callSid)?.transcript }) || changed;
+    if (!call) continue;
+    if (!settleMission(m, { ...call, transcript: loadDetail(call.callSid)?.transcript })) continue;
+    changed = true;
+    if (!call.endedAt) {
+      // Backfill an end time so the reconciled call shows in the history
+      // (the dashboard lists only calls carrying endedAt) instead of nowhere.
+      const rec = loadDetail(call.callSid) ?? { ...call, transcript: [] };
+      rec.endedAt ||= m.endedAt;
+      saveDetail(rec);
+      upsertSummary(rec);
+    }
   }
   if (changed) saveMissions(missions);
   return missions;

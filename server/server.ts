@@ -50,7 +50,11 @@ const routes: Record<string, unknown> = { "/": (): Response => pageResponse() };
 // webhook signatures (fail closed) + the per-call media token.
 const PAGE_TOKEN = (process.env.OPEN_BOT_PAGE_TOKEN || "").trim();
 function apiAuthed(req: Request): boolean {
-  if (!PAGE_TOKEN || PAGE_TOKEN === "dev-preview") return true;
+  // Fail closed: an absent or placeholder token authenticates nobody. The
+  // dashboard runtime always injects a real token, and this port can sit
+  // behind a public endpoint — open local access must be an explicit opt-in,
+  // never an empty credential.
+  if (!PAGE_TOKEN || PAGE_TOKEN === "dev-preview") return false;
   return (req.headers.get("x-open-bot-page-token") || "") === PAGE_TOKEN;
 }
 
@@ -154,15 +158,26 @@ const server = Bun.serve({
       return ok ? undefined : new Response("ws upgrade failed", { status: 400 });
     }
 
-        if (p === "/index.html" || p === "/missions" || p === "/settings") return pageResponse();
+    if (p === "/index.html" || p === "/missions" || p === "/settings") return pageResponse();
 
     // Tolerate /missions|/settings page prefixes from relative fetches.
     const apiPath = p.replace(/^\/(missions|settings)(?=\/api\/)/, "");
     if (apiPath.startsWith("/api/") && !apiAuthed(req)) return json({ error: "unauthorized" }, 401);
     if (apiPath === "/api/status" || apiPath === "/api/settings") return apiStatus();
-    if (apiPath === "/api/calls") return json({ call: loadDetail(url.searchParams.get("full") || "") , calls: loadCalls().slice(-60).reverse() });
+    if (apiPath === "/api/calls") {
+      const full = url.searchParams.get("full") || "";
+      // CallSid-shaped ids only: the value lands in a file path under DATA_DIR
+      // (same rule as the telephony webhooks — no dots, so no "..").
+      return json({ call: /^[A-Za-z0-9_-]{4,64}$/.test(full) ? loadDetail(full) : null, calls: loadCalls().slice(-60).reverse() });
+    }
     if (apiPath === "/api/missions") return json({ missions: reconcileMissions().slice(-60).reverse() });
-    if (apiPath === "/api/i18n") return json({ langs: I18N ?? {} });
+    if (apiPath === "/api/i18n") {
+      // Dashboard language contract: resolve the host hint (live-switching
+      // header first, then the plugin json setting); ?lang= is read
+      // client-side where it wins over this hint.
+      const hostLang = req.headers.get("x-open-bot-language") || String(loadConfig().settings?.language ?? "");
+      return json({ langs: I18N ?? {}, language: hostLang.slice(0, 2).toLowerCase() });
+    }
 
     if (apiPath === "/api/missions/place" && req.method === "POST") {
       let b: any = {};
@@ -188,11 +203,28 @@ const server = Bun.serve({
     /* Telephony webhooks: both providers speak TwiML/cXML form params. */
     const hookProvider = p.startsWith("/twilio/") ? "twilio" : p.startsWith("/signalwire/") ? "signalwire" : null;
     if (hookProvider) {
+      // Every provider webhook is POST-only — reject other methods before any
+      // signature or storage work.
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
       const params = await formParams(req);
       const c = conf();
-      if ((hookProvider === "signalwire" ? c.swVerify : c.verify) && !hookSigned(req, params, hookProvider))
-        return new Response("bad signature", { status: 403 });
+      // Inbound routes are wired on the ACTIVE provider's number: a signed
+      // post for another provider is a misroute, not a call. Outbound and
+      // status webhooks follow the per-mission provider override
+      // (--phone-provider on the call tool), so they are accepted whenever
+      // the signature verifies against that provider's own configured
+      // credentials — refusing them would strand a real, paid cross-provider
+      // call as 'ringing' forever with no settlement.
+      const inboundHook = p.endsWith("/voice") || p.endsWith("/voicemail");
+      if (inboundHook && hookProvider !== c.phoneProvider) return new Response("wrong provider", { status: 403 });
+      // Signatures are ALWAYS enforced (fail closed): Twilio signs with the
+      // Auth Token, SignalWire with the Signing Key. The legacy *_verify flags
+      // are kept in settings for display only — they no longer weaken this.
+      if (!hookSigned(req, params, hookProvider)) return new Response("bad signature", { status: 403 });
       const callSid = params.CallSid || url.searchParams.get("call") || "";
+      // CallSid lands in storage file names — reject anything that is not a
+      // plain provider id before it can reach a path (no dots: no "..").
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(callSid)) return new Response("bad call sid", { status: 400 });
 
       if (p.endsWith("/voice") && req.method === "POST") {
         const rec: CallRec = {
@@ -215,6 +247,7 @@ const server = Bun.serve({
           `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "in", from: params.From || "", to: params.To || "" }))}">` +
             `<Parameter name="callSid" value="${xmlAttr(callSid)}"/>` +
             `<Parameter name="dir" value="in"/>` +
+            `<Parameter name="t" value="${mediaToken(callSid)}"/>` +
             `<Parameter name="from" value="${xmlAttr(params.From || "")}"/>` +
             `<Parameter name="to" value="${xmlAttr(params.To || "")}"/>` +
             `</Stream></Connect>`,
@@ -245,6 +278,7 @@ const server = Bun.serve({
           `<Connect><Stream url="${xmlAttr(streamUrl({ call: callSid, dir: "out", mission: missionId ?? "" }))}">` +
             `<Parameter name="callSid" value="${xmlAttr(callSid)}"/>` +
             `<Parameter name="dir" value="out"/>` +
+            `<Parameter name="t" value="${mediaToken(callSid)}"/>` +
             (missionId ? `<Parameter name="mission" value="${xmlAttr(missionId)}"/>` : "") +
             `</Stream></Connect>`,
         );

@@ -1,14 +1,24 @@
 // Phone Agent — dashboard app (bundled by the control plane from index.html).
 // UI strings come from /api/i18n (manifest-resident dictionary, served by the
 // page server); the fallback below only covers a dead i18n route.
-var T = { net: "?", live: "Live", history: "History", missions: "Missions", newMission: "New mission",
+var T: Record<string, string> = { net: "?", live: "Live", history: "History", missions: "Missions", newMission: "New mission",
   ready: "Ready", setup: "Setup needed", place: "Place the call", placing: "…", hangup: "Hang up",
-  you: "Operator", agent: "Agent", caller: "Caller", set: "set", missing: "missing", report: "Report", vmTag: "voicemail" };
+  you: "Operator", agent: "Agent", caller: "Caller", set: "set", missing: "missing", report: "Report", vmTag: "voicemail",
+  tourBtn: "Guided tour" };
 function start(d) {
-  var lang = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  var L = (d && d.langs) || {};
-  T = L[lang] || L.en || T;
 function $(id){return document.getElementById(id)}
+var curLang='';
+// Dashboard language contract: ?lang= beats the host hint (x-open-bot-language
+// header / plugin json setting, resolved by /api/i18n), which beats the browser
+// locale. The dictionary is refreshed periodically so a live dashboard
+// language switch re-applies without a reload.
+function applyLang(d2) {
+  var lang = String(new URLSearchParams(location.search).get('lang') || (d2 && d2.language) || (navigator.language || 'en')).slice(0, 2).toLowerCase();
+  var L = (d2 && d2.langs) || {};
+  T = L[lang] || L.en || T;
+  if (lang === curLang) return;
+  curLang = lang;
+  try { document.documentElement.lang = lang; } catch (e) {}
 $('t-sub').textContent=T.callsSub;
 $('nav-calls').textContent=T.navCalls;$('nav-missions').textContent=T.navMissions;$('nav-settings').textContent=T.navSettings;
 $('t-live').textContent=T.live;$('t-hist').textContent=T.history;
@@ -23,6 +33,18 @@ $('l-adv').textContent=T.adv;$('l-voice').textContent=T.voice;$('l-model').textC
 $('l-from').textContent=T.fromLbl;$('l-prov').textContent=T.prov;$('l-inst').textContent=T.inst;
 $('l-caps').textContent=T.caps;$('l-tmo').textContent=T.tmo;
 $('s-cli').textContent=T.place2+'\nob-plugin-phone-agent-call --to "+18195550123" --mission "…"';
+$('tour-replay').textContent=T.tourBtn;
+}
+applyLang(d);
+// Guided tour replay: only wired when the dashboard bridge is present (the
+// raw browser has no window.openbot.tours), so it degrades to hidden. The
+// label follows the language via applyLang.
+var tr=$('tour-replay');
+if(window.openbot&&window.openbot.tours){
+  tr.style.display='';
+  tr.onclick=function(){window.openbot.tours.offer('phone-tour');};
+}
+setInterval(function(){fetch('api/i18n').then(function(r){return r.json()}).then(applyLang).catch(function(){});},10000);
 function banner(id,k,t){var b=$(id);b.className='banner '+k;b.textContent=t;}
 function fmt(s){s=Math.max(0,Math.round(s||0));var m=Math.floor(s/60);return m+':'+(s%60<10?'0':'')+(s%60);}
 function esc(s){var d=document.createElement('div');d.textContent=String(s==null?'':s);return d.innerHTML;}
@@ -37,7 +59,11 @@ function show(sec){current=sec;
 $('nav-calls').onclick=function(){show('calls');};
 $('nav-missions').onclick=function(){show('missions');};
 $('nav-settings').onclick=function(){show('settings');};
-var h=(location.hash||'').replace('#','');show(['calls','missions','settings'].indexOf(h)>=0?h:'calls');
+// Initial view: a frame opened at /missions or /settings (tour steps, pasted
+// links) preselects that section; otherwise the hash decides.
+var pm=(location.pathname||'').match(/(missions|settings)\/?$/);
+var h=pm?pm[1]:(location.hash||'').replace('#','');
+show(['calls','missions','settings'].indexOf(h)>=0?h:'calls');
 window.addEventListener('hashchange',function(){var h2=(location.hash||'').replace('#','');if(['calls','missions','settings'].indexOf(h2)>=0&&h2!==current)show(h2);});
 var activeSid='',beeped={};
 function beep(){try{var c=new (window.AudioContext||window.webkitAudioContext)();var o=c.createOscillator(),g=c.createGain();

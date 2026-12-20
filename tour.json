@@ -1,0 +1,84 @@
+{
+  "id": "phone-tour",
+  "title": { "en": "Guided tour", "fr": "Visite guidée" },
+  "version": 1,
+  "steps": [
+    {
+      "id": "welcome",
+      "page": "app:phone",
+      "targets": ["nav.phone.title"],
+      "highlight": "circle",
+      "title": { "en": "Real phone calls with an AI voice", "fr": "De vrais appels avec une voix IA" },
+      "description": {
+        "en": "Phone Agent places and answers real phone calls with an AI voice agent — from any chat thread or from this dashboard. You only pay your provider's call minutes and your xAI key.",
+        "fr": "Phone Agent passe et répond à de vrais appels téléphoniques avec un agent vocal IA — depuis n'importe quel fil de discussion ou depuis ce tableau de bord. Vous ne payez que les minutes d'appel de votre fournisseur et votre clé xAI."
+      }
+    },
+    {
+      "id": "sections",
+      "page": "app:phone",
+      "targets": ["nav.phone.tabs"],
+      "highlight": "circle",
+      "title": { "en": "Three views", "fr": "Trois vues" },
+      "description": {
+        "en": "Calls shows live calls and history, Missions lists the calls placed from threads or here, and Settings holds the setup checklist and webhooks.",
+        "fr": "Appels montre les appels en direct et l'historique, Missions liste les appels lancés depuis des fils ou d'ici, et Réglages contient la liste de vérification et les webhooks."
+      }
+    },
+    {
+      "id": "live-call",
+      "page": "app:phone",
+      "targets": ["nav.calls.live"],
+      "highlight": "spotlight",
+      "title": { "en": "Follow a live call", "fr": "Suivre un appel en direct" },
+      "description": {
+        "en": "While a call is live, the transcript streams here. You can whisper a private note to the agent (the caller never hears it) or hang up with one click.",
+        "fr": "Pendant un appel en direct, la transcription arrive ici. Vous pouvez chuchoter une note privée à l'agent (l'appelant ne l'entend jamais) ou raccrocher en un clic."
+      }
+    },
+    {
+      "id": "history",
+      "page": "app:phone",
+      "targets": ["nav.calls.history"],
+      "highlight": "spotlight",
+      "title": { "en": "Call history", "fr": "Historique des appels" },
+      "description": {
+        "en": "Every finished call lands here with its time, direction, number, duration and status — including voicemail tags when a message was taken.",
+        "fr": "Chaque appel terminé arrive ici avec son heure, son sens, son numéro, sa durée et son statut — avec la mention boîte vocale quand un message a été pris."
+      }
+    },
+    {
+      "id": "new-mission",
+      "page": "app:phone/missions",
+      "targets": ["nav.mission.form"],
+      "highlight": "spotlight",
+      "title": { "en": "Place a call from here", "fr": "Lancer un appel d'ici" },
+      "description": {
+        "en": "Type a phone number and a mission in plain words, then place the call. The agent reports back in the thread afterwards. Advanced parameters tune voice, model, caller number and more.",
+        "fr": "Entrez un numéro de téléphone et une mission en mots simples, puis lancez l'appel. L'agent fait ensuite son rapport dans le fil. Les paramètres avancés ajustent la voix, le modèle, le numéro d'appel et plus."
+      }
+    },
+    {
+      "id": "settings",
+      "page": "app:phone/settings",
+      "targets": ["nav.settings.checks"],
+      "highlight": "spotlight",
+      "title": { "en": "Setup checklist", "fr": "Liste de vérification" },
+      "description": {
+        "en": "This checklist shows exactly what is still missing — API key, phone account, number and public URL. The webhook URLs to paste in your provider console and the self-healing tunnel status are just below.",
+        "fr": "Cette liste montre exactement ce qui manque encore — clé API, compte téléphonique, numéro et URL publique. Les URL de webhooks à coller dans la console de votre fournisseur et l'état du tunnel auto-réparateur sont juste en dessous."
+      }
+    },
+    {
+      "id": "replay",
+      "page": "app:phone",
+      "targets": ["nav.phone.replay"],
+      "highlight": "circle",
+      "title": { "en": "Replay anytime", "fr": "Reprendre à tout moment" },
+      "description": {
+        "en": "This button replays the guided tour whenever you want. Enjoy your calls!",
+        "fr": "Ce bouton reprend la visite guidée quand vous voulez. Bons appels !"
+      }
+    }
+  ]
+}

@@ -117,10 +117,11 @@ Either provider:
    “A call comes in” to `<public_base>/twilio/voice` (Twilio) or
    `<public_base>/signalwire/voice` (SignalWire), HTTP POST. Optional status
    callback: `/twilio/status` or `/signalwire/status`.
-6. Webhook signatures are verified BY DEFAULT (fail closed): Twilio needs the
+6. Webhook signatures are ALWAYS enforced (fail closed): Twilio needs the
    Auth Token configured (it doubles as the signing key), SignalWire needs the
    Signing Key — without it, incoming SignalWire calls are refused with 403.
-   Turn a `*_verify` off only for private tests against a mock.
+   The legacy `*_verify` flags are display-only; the mock scripts sign their
+   posts, so sandbox replays keep working.
    The `/media` audio bridge is always token-gated: the server bakes a
    per-call HMAC token into the wss stream URL it hands the provider, so
    outside parties cannot open it, converse with the agent or spend xAI

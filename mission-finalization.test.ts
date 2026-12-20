@@ -7,7 +7,7 @@ test("settles outbound missions immediately and recovers matching historical cal
   try {
     const result = Bun.spawnSync([process.execPath, "-e", `
       import assert from "node:assert/strict";
-      import { DATA_DIR, finalizeFromStatus, loadDetail, loadMissions, reconcileMissions, saveDetail, upsertSummary, writeJsonFile } from "./server/core.ts";
+      import { DATA_DIR, finalizeFromStatus, loadCalls, loadDetail, loadMissions, reconcileMissions, saveDetail, upsertSummary, writeJsonFile } from "./server/core.ts";
       assert.equal(DATA_DIR, process.env.HOME + "/.open-bot/pages-data/phone-agent-test");
       const startedAt = "2026-01-01T00:00:00Z";
       const mission = (id, callSid) => ({ id, callSid, status: "ringing", createdAt: startedAt, to: "+15550100100", mission: "test" });
@@ -31,11 +31,25 @@ test("settles outbound missions immediately and recovers matching historical cal
       saveDetail(historical);
       upsertSummary(historical);
       upsertSummary({ ...historical, callSid: "CA5", missionId: "different-mission" });
+      // Marketplace c3198113: the bridge close marks an outbound call "completed"
+      // without endedAt when the provider status callback is lost; the orphaned
+      // mission must still settle with a delivery-unknown report and the call
+      // record must gain an end time so it appears in the history list.
+      const missions6 = loadMissions();
+      missions6.push({ id: "m6", callSid: "CA6", status: "ringing", createdAt: startedAt, to: "+15550100100", mission: "test" });
+      writeJsonFile("missions.json", missions6);
+      const orphan = { callSid: "CA6", direction: "out", missionId: "m6", startedAt, status: "completed", answered: true, transcript: [] };
+      saveDetail(orphan);
+      upsertSummary(orphan);
       const recovered = reconcileMissions();
       assert.equal(recovered[2].status, "done");
       assert.match(recovered[2].report, /See the call transcript/);
       assert.equal(recovered[3].status, "ringing");
       assert.equal(recovered[4].status, "ringing");
+      assert.equal(recovered[5].status, "done");
+      assert.match(recovered[5].report, /Delivery unknown.*No call transcript/);
+      assert.equal(loadDetail("CA6").endedAt, recovered[5].endedAt);
+      assert.equal(loadCalls().find((c) => c.callSid === "CA6").endedAt, recovered[5].endedAt);
       assert.deepEqual(loadMissions(), recovered);
     `], { cwd: import.meta.dir, env: { HOME: home, OPEN_BOT_PLUGIN_ID: "phone-agent-test" }, stderr: "pipe" });
     expect(result.stderr.toString()).toBe("");

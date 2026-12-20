@@ -137,10 +137,14 @@ const playChunks = (chunks: string[]) => {
 };
 
 ws.addEventListener("open", () => {
+  // The per-call media token rides the TwiML <Parameter> — echo it back like a
+  // real provider does, even on the queryless (stripped) connection.
+  const mediaToken = twiml.match(/<Parameter name="t" value="([a-f0-9]{64})"\/>/)?.[1];
+  if (!mediaToken) fail("TwiML missing 64-hex t Parameter");
   ws.send(JSON.stringify({
     event: "start", sequenceNumber: "1", streamSid: "MSmock", start: {
       streamSid: "MSmock", accountSid: "ACmock", callSid: CALLSID, tracks: ["inbound"],
-      customParameters: { callSid: CALLSID, dir: "in", from: FROM, to: TO },
+      customParameters: { callSid: CALLSID, dir: "in", from: FROM, to: TO, t: mediaToken },
     }, streamSid: "MSmock",
   }));
   log("stream started — waiting for the agent's greeting…");
