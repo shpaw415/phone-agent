@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createHmac } from "node:crypto";
 
 test("dashboard APIs fail closed on missing or placeholder page tokens", async () => {
-  const home = mkdtempSync("/tmp/opencode/phone-agent-authtok-");
+  const home = mkdtempSync("/tmp/phone-agent-authtok-");
   const configDir = join(home, ".config/open-bot");
   const fakeBin = join(home, "bin");
   mkdirSync(configDir, { recursive: true });
@@ -43,13 +43,13 @@ test("dashboard APIs fail closed on missing or placeholder page tokens", async (
       }
     }
   } finally {
-    if (!home.startsWith("/tmp/opencode/phone-agent-authtok-")) throw new Error("unsafe cleanup target");
+    if (!home.startsWith("/tmp/phone-agent-authtok-")) throw new Error("unsafe cleanup target");
     rmSync(home, { recursive: true, force: true });
   }
 }, 30_000);
 
 for (const frozen of [false, true]) test(`signed hooks and one-use media starts fail closed (${frozen ? "frozen payload" : "checkout"})`, async () => {
-  const home = mkdtempSync("/tmp/opencode/phone-agent-auth-");
+  const home = mkdtempSync("/tmp/phone-agent-auth-");
   const id = "phone-agent-auth-test";
   const configDir = join(home, ".config/open-bot");
   const dataDir = join(home, ".open-bot/pages-data", id);
@@ -239,7 +239,7 @@ for (const frozen of [false, true]) test(`signed hooks and one-use media starts 
     for (const ws of sockets) try { ws.close(); } catch {}
     child.kill(); await child.exited;
     stub.stop(true);
-    if (!home.startsWith("/tmp/opencode/phone-agent-auth-")) throw new Error("unsafe cleanup target");
+    if (!home.startsWith("/tmp/phone-agent-auth-")) throw new Error("unsafe cleanup target");
     rmSync(home, { recursive: true, force: true });
   }
 }, 30_000);
